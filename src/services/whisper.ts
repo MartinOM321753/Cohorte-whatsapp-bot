@@ -27,8 +27,7 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
 
     const FormData = (await import('form-data')).default;
     const form = new FormData();
-    form.append('file', fs.createReadStream(tempFile), { filename: `audio.${ext}`, contentType: mimeType });
-    form.append('language', 'es');
+    form.append('audio_file', fs.createReadStream(tempFile), { filename: `audio.${ext}`, contentType: mimeType });
 
     const res = await axios.post(`${WHISPER_URL}/asr`, form, {
       headers: form.getHeaders(),
@@ -36,6 +35,8 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
       params: {
         output: 'json',
         language: 'es',
+        encode: 'true',
+        task: 'transcribe',
       },
     });
 
