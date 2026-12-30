@@ -15,23 +15,71 @@ const RESPONSE_DELAY_MS = parseInt(process.env.RESPONSE_DELAY_MS || '1500', 10);
 type Reply = (text: string) => Promise<void>;
 
 const YES = /^(s[ií]|si|confirmo|correcto|ok|adelante|dale|claro|por supuesto|afirmativo)$/i;
-const NO = /^(no|corregir|cambiar|cancelar|regresar|atrás|atras|volver)$/i;
+const NO = /^(no|corregir|cambiar|regresar|atrás|atras|volver)$/i;
+const CANCEL_FLOW = /^(cancelar|cancelado|salir|menu|menú|inicio|empezar de nuevo|ya no|dejalo|déjalo|olvida|olvidalo|olvídalo|no importa)$/i;
+const GREETING_RE = /^(hola|buenos d[ií]as|buenas tardes|buenas noches|hey|hi|qu[eé] tal|saludos)$/i;
+
+const IN_FLOW_STATES = new Set([
+  ConversationState.SCHEDULE_IDENTIFY,
+  ConversationState.SCHEDULE_COLLECT_DATA,
+  ConversationState.SCHEDULE_PICK_DATE,
+  ConversationState.SCHEDULE_CONFIRM,
+  ConversationState.CANCEL_IDENTIFY,
+  ConversationState.CANCEL_LIST,
+  ConversationState.CANCEL_CONFIRM,
+]);
 
 const GREETING =
-  '¡Hola! Soy el asistente virtual de la Cohorte de Trabajadores de la Salud. 🏥\n\n' +
-  'Puedo ayudarle con información sobre el proyecto, agendar o cancelar citas, ' +
+  'Hola, soy el asistente virtual de la Cohorte de Trabajadores de la Salud.\n\n' +
+  'Puedo ayudarle con informacion sobre el proyecto, agendar o cancelar citas, ' +
   'y ponerle en contacto con el equipo.\n\n' +
-  '¿En qué puedo ayudarle?';
+  '¿En que puedo ayudarle?';
+
+function validateCURP(v: string): string | null {
+  const curp = v.toUpperCase().trim();
+  if (curp.length !== 18) return 'El CURP debe tener exactamente 18 caracteres.';
+  // AAAA######HSSSSSCC — 4 letras, 6 digitos (fecha), H/M, 2 letras (estado), 3 consonantes, 1 digito/letra, 1 digito
+  if (!/^[A-Z]{4}\d{6}[HM][A-Z]{2}[A-Z]{3}[A-Z0-9]\d$/.test(curp))
+    return 'El formato del CURP no es valido. Verifique que tenga el formato correcto (ejemplo: GARC850101HDFRRL09).';
+  // Validate the date part makes sense
+  const yy = parseInt(curp.substring(4, 6));
+  const mm = parseInt(curp.substring(6, 8));
+  const dd = parseInt(curp.substring(8, 10));
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31)
+    return 'La fecha dentro del CURP no es valida. Verifique sus datos.';
+  // Validate state code
+  const validStates = ['AS','BC','BS','CC','CL','CM','CS','CH','DF','DG','GT','GR','HG','JC','MC','MN','MS','NT','NL','OC','PL','QT','QR','SP','SL','SR','TC','TS','TL','VZ','YN','ZS','NE'];
+  const state = curp.substring(11, 13);
+  if (!validStates.includes(state))
+    return 'La clave de estado en el CURP no es valida. Verifique sus datos.';
+  return null;
+}
+
+function validateNSS(v: string): string | null {
+  const nss = v.replace(/[\s-]/g, '');
+  if (!/^\d{11}$/.test(nss)) return 'El NSS debe tener exactamente 11 digitos.';
+  // Luhn check for NSS
+  let sum = 0;
+  for (let i = 0; i < 11; i++) {
+    let d = parseInt(nss[i]) * (i % 2 === 0 ? 1 : 2);
+    if (d > 9) d -= 9;
+    sum += d;
+  }
+  if (sum % 10 !== 0) return 'El numero de seguro social no parece ser valido. Verifique sus digitos.';
+  return null;
+}
 
 const COLLECT_FIELDS: { field: keyof NewParticipantData; prompt: string; validate?: (v: string) => string | null }[] = [
-  { field: 'nombre', prompt: '¿Cuál es su nombre(s)?' },
+  { field: 'institucion', prompt: '¿A que institucion de salud pertenece?\n\nPor ejemplo: IMSS, ISSSTE, SSA, UNAM, Hospital General, etc.' },
+  { field: 'nss', prompt: '¿Cual es su Numero de Seguro Social (NSS)? (11 digitos)', validate: validateNSS },
+  { field: 'nombre', prompt: '¿Cual es su nombre(s)?' },
   { field: 'apellidoPaterno', prompt: '¿Su apellido paterno?' },
   { field: 'apellidoMaterno', prompt: '¿Su apellido materno? (si no tiene, escriba "ninguno")' },
-  { field: 'curp', prompt: '¿Su CURP? (18 caracteres)', validate: v => /^[A-Z]{4}\d{6}[HM][A-Z]{5}[A-Z0-9]\d$/.test(v.toUpperCase()) ? null : 'El CURP no tiene un formato válido. Intente de nuevo.' },
-  { field: 'fechaNacimiento', prompt: '¿Su fecha de nacimiento? (DD/MM/AAAA)', validate: v => /^\d{2}\/\d{2}\/\d{4}$/.test(v) ? null : 'Formato inválido. Use DD/MM/AAAA.' },
+  { field: 'curp', prompt: '¿Su CURP? (18 caracteres)', validate: validateCURP },
+  { field: 'fechaNacimiento', prompt: '¿Su fecha de nacimiento? (DD/MM/AAAA)', validate: v => /^\d{2}\/\d{2}\/\d{4}$/.test(v) ? null : 'Formato invalido. Use DD/MM/AAAA.' },
   { field: 'sexo', prompt: '¿Su sexo? (M o F)', validate: v => /^[MF]$/i.test(v) ? null : 'Escriba M (masculino) o F (femenino).' },
-  { field: 'telefono', prompt: '¿Su número de teléfono? (10 dígitos)', validate: v => /^\d{10}$/.test(v) ? null : 'El teléfono debe tener exactamente 10 dígitos.' },
-  { field: 'email', prompt: '¿Su correo electrónico?', validate: v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? null : 'El correo no tiene un formato válido.' },
+  { field: 'telefono', prompt: '¿Su numero de telefono? (10 digitos)', validate: v => /^\d{10}$/.test(v) ? null : 'El telefono debe tener exactamente 10 digitos.' },
+  { field: 'email', prompt: '¿Su correo electronico?', validate: v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? null : 'El correo no tiene un formato valido.' },
 ];
 
 type Intent = 'schedule' | 'cancel' | 'human' | 'chat';
@@ -103,8 +151,47 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
   if (/^(salir|terminar|fin|adios|adiós|bye|chao)$/i.test(msg)) {
     resetConversation(jid);
     await delay(RESPONSE_DELAY_MS);
-    await reply('¡Hasta luego! Si necesita algo más, no dude en escribirme.');
+    await reply('¡Hasta luego! Si necesita algo mas, no dude en escribirme.');
     return;
+  }
+
+  // Global escape: if user is stuck in a flow and says cancel/hello/etc, break out
+  if (IN_FLOW_STATES.has(ctx.state)) {
+    if (CANCEL_FLOW.test(msg)) {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      ctx.pendingAppointment = undefined;
+      ctx.appointmentsToCancel = undefined;
+      ctx.selectedCancelIndex = undefined;
+      setConversation(jid, ctx);
+      await delay(RESPONSE_DELAY_MS);
+      await sendReply(jid, ctx, 'Entendido, he cancelado el proceso. ¿En que puedo ayudarle?', reply);
+      return;
+    }
+    if (GREETING_RE.test(msg)) {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      ctx.pendingAppointment = undefined;
+      ctx.appointmentsToCancel = undefined;
+      ctx.selectedCancelIndex = undefined;
+      setConversation(jid, ctx);
+      await delay(RESPONSE_DELAY_MS);
+      await sendReply(jid, ctx, GREETING, reply);
+      return;
+    }
+    // If user changes topic entirely while in a flow, detect intent
+    const escapeIntent = detectIntent(msg);
+    if (escapeIntent === 'human') {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      setConversation(jid, ctx);
+      await delay(RESPONSE_DELAY_MS);
+      await handleChatting(jid, msg, ctx, reply);
+      return;
+    }
   }
 
   // Natural response delay to avoid WhatsApp flagging
@@ -284,14 +371,42 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
     return;
   }
 
-  const folio = msg.toUpperCase();
-  const participant = await api.searchParticipantByFolio(folio);
+  // Extract potential folio from the message (user might say "mi folio es 086002" or just "086002")
+  const folioMatch = msg.match(/\b(COH-?\d{2}-?\d{5}|\d{5,6})\b/i);
+  const folioCandidate = folioMatch ? folioMatch[1].toUpperCase() : msg.trim().toUpperCase();
+
+  // Try the extracted candidate first
+  let participant = await api.searchParticipantByFolio(folioCandidate);
+
+  // If not found and it's numeric, try with COH prefix variations
+  if (!participant && /^\d{5,6}$/.test(folioCandidate)) {
+    const year = new Date().getFullYear().toString().slice(-2);
+    const padded = folioCandidate.padStart(5, '0');
+    participant = await api.searchParticipantByFolio(`COH-${year}-${padded}`);
+  }
+
   if (!participant) {
-    await sendReply(
-      jid, ctx,
-      'No encontré un participante con ese dato. Verifique e intente de nuevo, o escriba *nuevo* si desea registrarse.',
-      reply,
-    );
+    // Don't just repeat the same message — if we already told them once, be more helpful
+    const alreadyTried = ctx.history.filter(h => h.role === 'assistant' && h.content.includes('No encontre')).length;
+    if (alreadyTried >= 1) {
+      // After one failed attempt, offer to break out or try differently
+      await sendReply(
+        jid, ctx,
+        'No he podido encontrar ese folio. El formato usual es COH-25-00123 (letras, guion, dos digitos del ano, guion, cinco digitos).\n\n' +
+        'Si no cuenta con su folio, puede:\n' +
+        '- Escribir *nuevo* para registrarse\n' +
+        '- Escribir *cancelar* para volver al inicio\n' +
+        '- Contactar al equipo para que le proporcionen su folio',
+        reply,
+      );
+    } else {
+      await sendReply(
+        jid, ctx,
+        'No encontre un participante con ese dato. El formato del folio es COH-25-00123.\n\n' +
+        'Verifique e intente de nuevo, o escriba *nuevo* si desea registrarse.',
+        reply,
+      );
+    }
     return;
   }
 
@@ -303,7 +418,7 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
 
   await sendReply(
     jid, ctx,
-    `Participante identificado: *${ctx.participantName}* (${participant.folio}) ✅\n\n` +
+    `Participante identificado: *${ctx.participantName}* (${participant.folio})\n\n` +
     'Por favor, indique la fecha y hora deseada para su cita.\n' +
     'Formato: DD/MM/AAAA HH:MM\n' +
     'Ejemplo: 15/01/2027 09:00\n\n' +
@@ -314,21 +429,85 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
 
 // ── Schedule: collect new participant data ──────────────────────────────
 
+const FIELD_LABELS: Record<string, string> = {
+  institucion: 'Institucion',
+  nss: 'NSS',
+  nombre: 'Nombre',
+  apellidoPaterno: 'Apellido paterno',
+  apellidoMaterno: 'Apellido materno',
+  curp: 'CURP',
+  fechaNacimiento: 'Fecha de nacimiento',
+  sexo: 'Sexo',
+  telefono: 'Telefono',
+  email: 'Correo',
+};
+
+function buildDataSummary(data: Partial<NewParticipantData>): string {
+  return '*Resumen de sus datos:*\n\n' +
+    `1. Institucion: ${data.institucion || ''}\n` +
+    `2. NSS: ${data.nss || ''}\n` +
+    `3. Nombre: ${data.nombre || ''}\n` +
+    `4. Apellido paterno: ${data.apellidoPaterno || ''}\n` +
+    `5. Apellido materno: ${data.apellidoMaterno || '(ninguno)'}\n` +
+    `6. CURP: ${data.curp || ''}\n` +
+    `7. Fecha de nacimiento: ${data.fechaNacimiento || ''}\n` +
+    `8. Sexo: ${data.sexo === 'M' ? 'Masculino' : data.sexo === 'F' ? 'Femenino' : ''}\n` +
+    `9. Telefono: ${data.telefono || ''}\n` +
+    `10. Correo: ${data.email || ''}`;
+}
+
 async function handleCollectData(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
+  // If we are in correction mode (collectField starts with 'correct_')
+  if (ctx.collectField === 'correct_select') {
+    const num = parseInt(msg);
+    if (num >= 1 && num <= COLLECT_FIELDS.length) {
+      const targetField = COLLECT_FIELDS[num - 1];
+      ctx.collectField = targetField.field;
+      setConversation(jid, ctx);
+      await sendReply(jid, ctx, `Escriba el nuevo valor para *${FIELD_LABELS[targetField.field]}*:`, reply);
+      return;
+    }
+    if (YES.test(msg) || /^(listo|todo bien|esta bien|correcto)$/i.test(msg)) {
+      ctx.state = ConversationState.SCHEDULE_CONFIRM;
+      ctx.collectField = undefined;
+      setConversation(jid, ctx);
+      await sendReply(jid, ctx,
+        buildDataSummary(ctx.newParticipantData || {}) + '\n\n¿Los datos son correctos? (si / no)',
+        reply);
+      return;
+    }
+    await sendReply(jid, ctx, 'Escriba el numero del dato que desea corregir (1-10), o *listo* si ya estan bien.', reply);
+    return;
+  }
+
   const fieldIndex = COLLECT_FIELDS.findIndex(f => f.field === ctx.collectField);
   if (fieldIndex === -1) {
     ctx.state = ConversationState.CHATTING;
     setConversation(jid, ctx);
-    await sendReply(jid, ctx, 'Ocurrió un error en el registro. ¿En qué más puedo ayudarle?', reply);
+    await sendReply(jid, ctx, 'Ocurrio un error en el registro. ¿En que mas puedo ayudarle?', reply);
     return;
   }
 
   const fieldDef = COLLECT_FIELDS[fieldIndex];
   let value = msg.trim();
 
+  // Detect mid-flow corrections
+  if (/^(me equivoqu[eé]|error|esta mal|corregir|me confund[ií]|cambiar)/i.test(value)) {
+    if (fieldIndex > 0) {
+      // Go back one field
+      ctx.collectField = COLLECT_FIELDS[fieldIndex - 1].field;
+      setConversation(jid, ctx);
+      await sendReply(jid, ctx,
+        `Sin problema, volvamos al dato anterior.\n\n${COLLECT_FIELDS[fieldIndex - 1].prompt}`,
+        reply);
+      return;
+    }
+  }
+
   if (fieldDef.field === 'apellidoMaterno' && /^(ninguno|no|na|n\/a|no tengo)$/i.test(value)) value = '';
-  if (fieldDef.field === 'curp') value = value.toUpperCase();
+  if (fieldDef.field === 'curp') value = value.toUpperCase().trim();
   if (fieldDef.field === 'sexo') value = value.toUpperCase();
+  if (fieldDef.field === 'nss') value = value.replace(/[\s-]/g, '');
 
   if (fieldDef.validate) {
     const error = fieldDef.validate(value);
@@ -355,14 +534,7 @@ async function handleCollectData(jid: string, msg: string, ctx: ConversationCont
 
   await sendReply(
     jid, ctx,
-    '📋 *Resumen de sus datos:*\n\n' +
-    `• Nombre: ${data.nombre} ${data.apellidoPaterno} ${data.apellidoMaterno || ''}\n` +
-    `• CURP: ${data.curp}\n` +
-    `• Fecha de nacimiento: ${data.fechaNacimiento}\n` +
-    `• Sexo: ${data.sexo === 'M' ? 'Masculino' : 'Femenino'}\n` +
-    `• Teléfono: ${data.telefono}\n` +
-    `• Correo: ${data.email}\n\n` +
-    '¿Los datos son correctos? (sí / no)',
+    buildDataSummary(data) + '\n\n¿Los datos son correctos? (si / no)',
     reply,
   );
 }
@@ -425,17 +597,20 @@ async function handleScheduleConfirm(jid: string, msg: string, ctx: Conversation
       setConversation(jid, ctx);
       await sendReply(jid, ctx, 'Entendido. Indique la nueva fecha y hora (DD/MM/AAAA HH:MM).', reply);
     } else {
+      // Instead of restarting, let them pick which field to correct
       ctx.state = ConversationState.SCHEDULE_COLLECT_DATA;
-      ctx.newParticipantData = {};
-      ctx.collectField = COLLECT_FIELDS[0].field;
+      ctx.collectField = 'correct_select' as any;
       setConversation(jid, ctx);
-      await sendReply(jid, ctx, 'Vamos a comenzar de nuevo.\n\n' + COLLECT_FIELDS[0].prompt, reply);
+      await sendReply(jid, ctx,
+        buildDataSummary(ctx.newParticipantData || {}) +
+        '\n\nEscriba el *numero* del dato que desea corregir (1-10):',
+        reply);
     }
     return;
   }
 
   if (!YES.test(msg)) {
-    await sendReply(jid, ctx, 'Escriba *sí* para confirmar o *no* para corregir.', reply);
+    await sendReply(jid, ctx, 'Escriba *si* para confirmar o *no* para corregir.', reply);
     return;
   }
 
@@ -490,10 +665,21 @@ async function handleScheduleConfirm(jid: string, msg: string, ctx: Conversation
 // ── Cancel: identify ───────────────────────────────────────────────────
 
 async function handleCancelIdentify(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
-  const folio = msg.toUpperCase();
-  const participant = await api.searchParticipantByFolio(folio);
+  const folioMatch = msg.match(/\b(COH-?\d{2}-?\d{5}|\d{5,6})\b/i);
+  const folioCandidate = folioMatch ? folioMatch[1].toUpperCase() : msg.trim().toUpperCase();
+
+  let participant = await api.searchParticipantByFolio(folioCandidate);
+  if (!participant && /^\d{5,6}$/.test(folioCandidate)) {
+    const year = new Date().getFullYear().toString().slice(-2);
+    const padded = folioCandidate.padStart(5, '0');
+    participant = await api.searchParticipantByFolio(`COH-${year}-${padded}`);
+  }
+
   if (!participant) {
-    await sendReply(jid, ctx, 'No encontré un participante con ese folio. Verifique e intente de nuevo.', reply);
+    await sendReply(jid, ctx,
+      'No encontre un participante con ese folio. El formato es COH-25-00123.\n' +
+      'Verifique e intente de nuevo, o escriba *cancelar* para volver al inicio.',
+      reply);
     return;
   }
 

@@ -35,7 +35,7 @@ export interface ConversationContext {
   participantFolio?: string;
   participantName?: string;
   newParticipantData?: Partial<NewParticipantData>;
-  collectField?: keyof NewParticipantData;
+  collectField?: keyof NewParticipantData | 'correct_select';
   pendingAppointment?: PendingAppointment;
   appointmentsToCancel?: AppointmentSummary[];
   selectedCancelIndex?: number;
@@ -51,6 +51,8 @@ export interface ChatSummary {
 }
 
 export interface NewParticipantData {
+  institucion: string;
+  nss: string;
   nombre: string;
   segundoNombre: string;
   apellidoPaterno: string;
