@@ -3,7 +3,7 @@ import { getConversation, setConversation, resetConversation } from '../services
 import { pushMessage } from '../services/message-store';
 import * as api from '../services/api-client';
 import { findFAQAnswer } from '../knowledge/faq';
-import { chat } from '../services/ollama';
+import { chat, classifyMessage, ClassifyResult } from '../services/ollama';
 import { config } from '../config/env';
 import { getLogger } from '../services/logger';
 
@@ -197,6 +197,43 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
   // Natural response delay to avoid WhatsApp flagging
   await delay(RESPONSE_DELAY_MS);
 
+  // Use Ollama to understand the message in context (non-blocking: falls back to regex if unavailable)
+  const classification = await classifyMessage(msg, ctx.state, ctx.history);
+  if (classification) {
+    log.info({ intent: classification.intent, confidence: classification.confidence, state: ctx.state }, 'AI classification');
+  }
+
+  // AI-driven escape from stuck states
+  if (IN_FLOW_STATES.has(ctx.state) && classification) {
+    if (classification.intent === 'cancel_flow') {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      ctx.pendingAppointment = undefined;
+      ctx.appointmentsToCancel = undefined;
+      ctx.selectedCancelIndex = undefined;
+      setConversation(jid, ctx);
+      await sendReply(jid, ctx, 'Entendido, he cancelado el proceso. ¿En que puedo ayudarle?', reply);
+      return;
+    }
+    if (classification.intent === 'greeting' && classification.confidence > 0.7) {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      setConversation(jid, ctx);
+      await sendReply(jid, ctx, GREETING, reply);
+      return;
+    }
+    if (classification.intent === 'question' && classification.confidence > 0.8) {
+      ctx.state = ConversationState.CHATTING;
+      ctx.newParticipantData = undefined;
+      ctx.collectField = undefined;
+      setConversation(jid, ctx);
+      await handleChatting(jid, msg, ctx, reply);
+      return;
+    }
+  }
+
   switch (ctx.state) {
     case ConversationState.IDLE:
       await handleIdle(jid, msg, ctx, reply);
@@ -253,8 +290,8 @@ async function handleIdle(jid: string, msg: string, ctx: ConversationContext, re
     setConversation(jid, ctx);
     await reply(
       'Con gusto le ayudo a agendar una cita.\n\n' +
-      '¿Cuenta con su folio de participante? Si es así, por favor escríbalo.\n' +
-      'Si es nuevo/a en el proyecto, escríbame *nuevo*.',
+      '¿Cuenta con su folio de participante? Es un numero de hasta 6 digitos.\n' +
+      'Si es nuevo/a en el proyecto, digame *nuevo*.',
     );
     return;
   }
@@ -294,7 +331,15 @@ async function handleIdle(jid: string, msg: string, ctx: ConversationContext, re
 // ── Conversational state ───────────────────────────────────────────────
 
 async function handleChatting(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
-  const intent = detectIntent(msg);
+  // Use AI classification if available, fall back to regex
+  const aiClassification = await classifyMessage(msg, ctx.state, ctx.history);
+  const aiIntent = aiClassification?.intent;
+  const regexIntent = detectIntent(msg);
+
+  // Merge: AI takes precedence if confident, else regex
+  const intent = (aiIntent && aiClassification && aiClassification.confidence > 0.6)
+    ? (aiIntent === 'schedule' ? 'schedule' : aiIntent === 'cancel' ? 'cancel' : aiIntent === 'human' ? 'human' : regexIntent)
+    : regexIntent;
 
   if (intent === 'schedule') {
     ctx.state = ConversationState.SCHEDULE_IDENTIFY;
@@ -302,8 +347,8 @@ async function handleChatting(jid: string, msg: string, ctx: ConversationContext
     await sendReply(
       jid, ctx,
       'Con gusto le ayudo a agendar una cita.\n\n' +
-      '¿Cuenta con su folio de participante? Si es así, por favor escríbalo.\n' +
-      'Si es nuevo/a en el proyecto, escríbame *nuevo*.',
+      '¿Cuenta con su folio de participante? Es un numero de hasta 6 digitos.\n' +
+      'Si es nuevo/a en el proyecto, digame *nuevo*.',
       reply,
     );
     return;
@@ -314,7 +359,7 @@ async function handleChatting(jid: string, msg: string, ctx: ConversationContext
     setConversation(jid, ctx);
     await sendReply(
       jid, ctx,
-      'Con gusto le ayudo a cancelar su cita.\n\nPor favor, proporcione su folio de participante (formato COH-AA-NNNNN).',
+      'Con gusto le ayudo a cancelar su cita.\n\nPor favor, proporcioneme su folio (numero de hasta 6 digitos).',
       reply,
     );
     return;
@@ -371,28 +416,21 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
     return;
   }
 
-  // Extract potential folio from the message (user might say "mi folio es 086002" or just "086002")
-  const folioMatch = msg.match(/\b(COH-?\d{2}-?\d{5}|\d{5,6})\b/i);
-  const folioCandidate = folioMatch ? folioMatch[1].toUpperCase() : msg.trim().toUpperCase();
-
-  // Try the extracted candidate first
-  let participant = await api.searchParticipantByFolio(folioCandidate);
-
-  // If not found and it's numeric, try with COH prefix variations
-  if (!participant && /^\d{5,6}$/.test(folioCandidate)) {
-    const year = new Date().getFullYear().toString().slice(-2);
-    const padded = folioCandidate.padStart(5, '0');
-    participant = await api.searchParticipantByFolio(`COH-${year}-${padded}`);
+  // Folio is a 6-digit numeric code, padded with zeros (e.g. "86" -> "000086")
+  const digits = msg.replace(/\D/g, '');
+  let folio: string | null = null;
+  if (digits.length >= 1 && digits.length <= 6) {
+    folio = digits.padStart(6, '0');
   }
 
+  const participant = folio ? await api.searchParticipantByFolio(folio) : null;
+
   if (!participant) {
-    // Don't just repeat the same message — if we already told them once, be more helpful
     const alreadyTried = ctx.history.filter(h => h.role === 'assistant' && h.content.includes('No encontre')).length;
     if (alreadyTried >= 1) {
-      // After one failed attempt, offer to break out or try differently
       await sendReply(
         jid, ctx,
-        'No he podido encontrar ese folio. El formato usual es COH-25-00123 (letras, guion, dos digitos del ano, guion, cinco digitos).\n\n' +
+        'No he podido encontrar ese folio. El folio es un numero de hasta 6 digitos (por ejemplo: 086002).\n\n' +
         'Si no cuenta con su folio, puede:\n' +
         '- Escribir *nuevo* para registrarse\n' +
         '- Escribir *cancelar* para volver al inicio\n' +
@@ -402,7 +440,7 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
     } else {
       await sendReply(
         jid, ctx,
-        'No encontre un participante con ese dato. El formato del folio es COH-25-00123.\n\n' +
+        'No encontre un participante con ese folio. El folio es un numero de hasta 6 digitos.\n\n' +
         'Verifique e intente de nuevo, o escriba *nuevo* si desea registrarse.',
         reply,
       );
@@ -665,19 +703,16 @@ async function handleScheduleConfirm(jid: string, msg: string, ctx: Conversation
 // ── Cancel: identify ───────────────────────────────────────────────────
 
 async function handleCancelIdentify(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
-  const folioMatch = msg.match(/\b(COH-?\d{2}-?\d{5}|\d{5,6})\b/i);
-  const folioCandidate = folioMatch ? folioMatch[1].toUpperCase() : msg.trim().toUpperCase();
-
-  let participant = await api.searchParticipantByFolio(folioCandidate);
-  if (!participant && /^\d{5,6}$/.test(folioCandidate)) {
-    const year = new Date().getFullYear().toString().slice(-2);
-    const padded = folioCandidate.padStart(5, '0');
-    participant = await api.searchParticipantByFolio(`COH-${year}-${padded}`);
+  const digits = msg.replace(/\D/g, '');
+  let folio: string | null = null;
+  if (digits.length >= 1 && digits.length <= 6) {
+    folio = digits.padStart(6, '0');
   }
 
+  const participant = folio ? await api.searchParticipantByFolio(folio) : null;
   if (!participant) {
     await sendReply(jid, ctx,
-      'No encontre un participante con ese folio. El formato es COH-25-00123.\n' +
+      'No encontre un participante con ese folio. El folio es un numero de hasta 6 digitos.\n' +
       'Verifique e intente de nuevo, o escriba *cancelar* para volver al inicio.',
       reply);
     return;

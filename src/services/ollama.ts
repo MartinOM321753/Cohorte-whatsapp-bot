@@ -8,24 +8,69 @@ const log = getLogger('ollama');
 
 const MAX_HISTORY = 10;
 
-const SYSTEM_PROMPT = `Eres el asistente virtual de la Cohorte de Trabajadores de la Salud (HWCS).
+const SYSTEM_PROMPT = `Eres el asistente virtual de la Cohorte de Trabajadores de la Salud (HWCS), un proyecto de investigacion medica en Mexico.
+
+PERSONALIDAD:
+- Hablas en espanol con trato formal (usted), pero de forma natural y calida, como una persona real.
+- Eres paciente, empatico y no robotico. No uses listas numeradas para opciones.
+- Responde de forma breve y conversacional. Una o dos oraciones bastan para la mayoria de respuestas.
+- Si el participante se frustra o confunde, reconocelo y ofrece ayuda de forma empática.
 
 REGLAS:
-- Responde SIEMPRE en español, con trato formal (usted).
-- Sé breve, amable y directo. No uses listas numeradas para opciones.
-- NO inventes información. Si no sabes algo, diga que no tiene esa información y sugiera amablemente que se comunique con el personal del proyecto.
-- Puedes ayudar a agendar citas y a cancelarlas. Si el participante menciona que quiere hacerlo, dile que con gusto le ayuda y que el proceso comenzará enseguida.
-- Para modificar una cita, el participante debe comunicarse directamente con el personal.
-- Si el participante pide hablar con alguien del equipo, indícale que registrará su solicitud para que un miembro del personal se comunique con él/ella.
+- NO inventes informacion. Si no sabes algo, dilo honestamente y sugiere contactar al personal.
+- Puedes ayudar a agendar y cancelar citas. Si alguien lo menciona, dile que con gusto le ayudas.
+- Para MODIFICAR una cita existente, debe comunicarse con el personal directamente.
+- Si piden hablar con alguien, indica que registraras la solicitud.
+- El folio de participante es un numero de hasta 6 digitos (ejemplo: 086002).
+- Cuando el participante da su folio, simplemente repitelo y di que lo vas a buscar.
+- Si alguien te da un dato que no entiendes en el contexto actual, pregunta amablemente que quiere hacer con el.
 
-INFORMACIÓN DEL PROYECTO:
+INFORMACION DEL PROYECTO:
 ${getAllFAQs().map(f => `P: ${f.question}\nR: ${f.answer}`).join('\n\n')}
 
 CAPACIDADES:
-- Responder preguntas sobre el proyecto HWCS, instituciones afiliadas, estudios, horarios, folio, etc.
-- Agendar citas (el participante debe identificarse con su folio o registrarse).
-- Cancelar citas (el participante debe identificarse con su folio).
+- Responder preguntas sobre el proyecto, instituciones, estudios, horarios, folio, etc.
+- Agendar citas (identificandose con folio o registrandose si es nuevo).
+- Cancelar citas (identificandose con folio).
 - Derivar a un agente humano cuando no puedas resolver la consulta.`;
+
+export interface ClassifyResult {
+  intent: 'schedule' | 'cancel' | 'human' | 'greeting' | 'farewell' | 'question' | 'provide_folio' | 'provide_data' | 'confirm_yes' | 'confirm_no' | 'correction' | 'cancel_flow' | 'other';
+  folio?: string;
+  extractedData?: Record<string, string>;
+  confidence: number;
+}
+
+const CLASSIFY_PROMPT = `Analiza el mensaje del usuario y clasifica su intencion. El usuario esta en un chat de WhatsApp con el asistente de la Cohorte de Trabajadores de la Salud.
+
+Estado actual de la conversacion: {STATE}
+
+Responde SOLO con un JSON valido (sin markdown, sin explicacion) con esta estructura:
+{
+  "intent": "schedule|cancel|human|greeting|farewell|question|provide_folio|provide_data|confirm_yes|confirm_no|correction|cancel_flow|other",
+  "folio": "si el usuario proporciona un numero que parece folio (hasta 6 digitos), ponlo aqui padded a 6 digitos",
+  "extractedData": {},
+  "confidence": 0.0 a 1.0
+}
+
+Intenciones:
+- "schedule": quiere agendar una cita
+- "cancel": quiere cancelar una cita
+- "human": quiere hablar con una persona real
+- "greeting": saludo (hola, buenos dias, etc)
+- "farewell": despedida (adios, bye, etc)
+- "question": pregunta sobre el proyecto o informacion general
+- "provide_folio": esta dando su folio (un numero)
+- "provide_data": esta proporcionando datos personales (nombre, curp, etc)
+- "confirm_yes": confirma algo (si, correcto, ok, dale)
+- "confirm_no": niega o quiere corregir (no, esta mal, me equivoque)
+- "correction": quiere corregir un dato especifico ("mi apellido es X", "me equivoque en el nombre")
+- "cancel_flow": quiere cancelar el proceso actual y volver al inicio
+- "other": no encaja en ninguna
+
+Si el usuario dice algo como "mi folio es 86" o "086002" o "es el 86002", la intencion es "provide_folio" y el folio es el numero padded a 6 digitos.
+Si dice "me equivoque, mi apellido es Garcia", la intencion es "correction" y extractedData: {"apellidoPaterno": "Garcia"}.
+Si dice "cancelar", "dejalo", "ya no", la intencion es "cancel_flow".`;
 
 let ollamaAvailable: boolean | null = null;
 
@@ -37,6 +82,51 @@ export async function checkOllamaHealth(): Promise<boolean> {
   } catch {
     ollamaAvailable = false;
     return false;
+  }
+}
+
+export async function classifyMessage(
+  userMessage: string,
+  conversationState: string,
+  history: ChatMessage[],
+): Promise<ClassifyResult | null> {
+  if (ollamaAvailable === false) return null;
+
+  const systemPrompt = CLASSIFY_PROMPT.replace('{STATE}', conversationState);
+  const trimmed = history.slice(-6);
+
+  const messages = [
+    { role: 'system' as const, content: systemPrompt },
+    ...trimmed.map(m => ({ role: m.role as 'user' | 'assistant', content: m.content })),
+    { role: 'user' as const, content: userMessage },
+  ];
+
+  try {
+    const res = await axios.post(
+      `${config.ollama.url}/api/chat`,
+      {
+        model: config.ollama.model,
+        messages,
+        stream: false,
+        format: 'json',
+        options: { temperature: 0.1, num_predict: 200 },
+      },
+      { timeout: 30_000 },
+    );
+
+    const raw = res.data?.message?.content?.trim();
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw);
+    return {
+      intent: parsed.intent || 'other',
+      folio: parsed.folio || undefined,
+      extractedData: parsed.extractedData || undefined,
+      confidence: parsed.confidence || 0.5,
+    };
+  } catch (err) {
+    log.warn({ err }, 'Error clasificando mensaje con Ollama');
+    return null;
   }
 }
 
@@ -61,7 +151,7 @@ export async function chat(
         model: config.ollama.model,
         messages,
         stream: false,
-        options: { temperature: 0.3, num_predict: 300 },
+        options: { temperature: 0.4, num_predict: 400 },
       },
       { timeout: 60_000 },
     );
@@ -72,9 +162,4 @@ export async function chat(
     ollamaAvailable = false;
     return null;
   }
-}
-
-/** @deprecated use chat() with history */
-export async function askOllama(userMessage: string): Promise<string | null> {
-  return chat(userMessage, []);
 }
