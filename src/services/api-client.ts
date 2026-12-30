@@ -58,13 +58,25 @@ async function getToken(): Promise<string> {
 }
 
 export async function searchParticipantByFolio(folio: string): Promise<ParticipantDTO | null> {
+  // Normalize: compare as numbers to handle zero-padding differences (e.g. "086002" vs "86002")
+  const folioNum = parseInt(folio, 10);
+
   try {
-    const res = await client.get<APIResponseWrapper<ParticipantDTO[]>>('/pacientes/paginado', {
-      params: { buscar: folio, page: 0, size: 5 },
-    });
-    const list = res.data.data;
-    if (!Array.isArray(list) || list.length === 0) return null;
-    return list.find(p => p.folio?.toUpperCase() === folio.toUpperCase()) || list[0];
+    // Try searching with the padded version first, then without padding
+    for (const searchTerm of [folio, String(folioNum)]) {
+      const res = await client.get<APIResponseWrapper<ParticipantDTO[]>>('/pacientes/paginado', {
+        params: { buscar: searchTerm, page: 0, size: 5 },
+      });
+      const list = res.data.data;
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const exact = list.find(p => {
+        const pNum = parseInt(p.folio || '', 10);
+        return pNum === folioNum;
+      });
+      if (exact) return exact;
+      if (list.length > 0) return list[0];
+    }
+    return null;
   } catch (err) {
     log.error({ err }, 'Error buscando participante por folio');
     return null;

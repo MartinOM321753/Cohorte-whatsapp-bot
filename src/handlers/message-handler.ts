@@ -82,18 +82,21 @@ const COLLECT_FIELDS: { field: keyof NewParticipantData; prompt: string; validat
   { field: 'email', prompt: '¿Su correo electronico?', validate: v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? null : 'El correo no tiene un formato valido.' },
 ];
 
-type Intent = 'schedule' | 'cancel' | 'human' | 'chat';
+type Intent = 'schedule' | 'cancel' | 'human' | 'register' | 'chat';
 
 function detectIntent(msg: string): Intent {
   const n = msg.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-  if (/\b(agendar|agenda|programar|reservar|sacar cita|quiero cita|necesito cita|hacer cita|hacerme cita|mi cita|nueva cita)\b/.test(n))
+  if (/\b(agendar|agenda|programar|reservar|sacar cita|quiero cita|necesito cita|hacer cita|hacerme cita|mi cita|nueva cita|quiero una cita|una cita|quiero.*cita|necesito.*cita)\b/.test(n))
     return 'schedule';
 
-  if (/\b(cancelar|cancela|eliminar cita|quitar cita|no puedo ir|ya no voy|anular cita|deshacer cita)\b/.test(n))
+  if (/\b(cancelar mi cita|cancela mi cita|eliminar cita|quitar cita|no puedo ir|ya no voy|anular cita|deshacer cita|cancelar cita)\b/.test(n))
     return 'cancel';
 
-  if (/\b(agente|humano|persona real|hablar con alguien|atencion personal|personal del proyecto|comunicarme con|llamar)\b/.test(n))
+  if (/\b(soy nuev[oa]|me quiero registrar|quiero registrarme|registrarme|no tengo folio|nuevo participante|quiero participar|inscribirme)\b/.test(n))
+    return 'register';
+
+  if (/\b(agente|humano|persona real|hablar con alguien|atencion personal|personal del proyecto|comunicarme con|hablar con una persona)\b/.test(n))
     return 'human';
 
   return 'chat';
@@ -337,9 +340,28 @@ async function handleChatting(jid: string, msg: string, ctx: ConversationContext
   const regexIntent = detectIntent(msg);
 
   // Merge: AI takes precedence if confident, else regex
+  const mapAiIntent = (ai: string): Intent => {
+    if (ai === 'schedule') return 'schedule';
+    if (ai === 'cancel') return 'cancel';
+    if (ai === 'human') return 'human';
+    return 'chat';
+  };
   const intent = (aiIntent && aiClassification && aiClassification.confidence > 0.6)
-    ? (aiIntent === 'schedule' ? 'schedule' : aiIntent === 'cancel' ? 'cancel' : aiIntent === 'human' ? 'human' : regexIntent)
+    ? mapAiIntent(aiIntent)
     : regexIntent;
+
+  if (intent === 'register') {
+    ctx.state = ConversationState.SCHEDULE_COLLECT_DATA;
+    ctx.newParticipantData = {};
+    ctx.collectField = COLLECT_FIELDS[0].field;
+    setConversation(jid, ctx);
+    await sendReply(
+      jid, ctx,
+      'Con gusto, vamos a registrar sus datos para el proyecto.\n\n' + COLLECT_FIELDS[0].prompt,
+      reply,
+    );
+    return;
+  }
 
   if (intent === 'schedule') {
     ctx.state = ConversationState.SCHEDULE_IDENTIFY;
@@ -380,22 +402,24 @@ async function handleChatting(jid: string, msg: string, ctx: ConversationContext
 }
 
 async function handleChat(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
-  const faqAnswer = findFAQAnswer(msg);
-  if (faqAnswer) {
-    await sendReply(jid, ctx, faqAnswer, reply);
-    return;
-  }
-
+  // Ollama first — it understands context and gives natural answers
   const aiAnswer = await chat(msg, ctx.history);
   if (aiAnswer) {
     await sendReply(jid, ctx, aiAnswer, reply);
     return;
   }
 
+  // FAQ as fallback when Ollama is unavailable
+  const faqAnswer = findFAQAnswer(msg);
+  if (faqAnswer) {
+    await sendReply(jid, ctx, faqAnswer, reply);
+    return;
+  }
+
   await sendReply(
     jid, ctx,
-    'Disculpe, no tengo información específica sobre esa consulta. ' +
-    '¿Desea que registre su solicitud para que un miembro del equipo le contacte?',
+    'Disculpe, en este momento no puedo procesar su mensaje. ' +
+    'Si lo desea, puedo registrar su solicitud para que un miembro del equipo le contacte.',
     reply,
   );
 }

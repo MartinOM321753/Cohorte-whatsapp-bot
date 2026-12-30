@@ -39,14 +39,6 @@ const faqEntries: FAQEntry[] = [
       'el personal del proyecto.',
   },
   {
-    keywords: ['cita', 'agendar', 'sacar cita', 'programar', 'reservar'],
-    question: '¿Cómo puedo agendar una cita?',
-    answer:
-      'Puede agendar su cita a través de este mismo chat. Solo dígame que desea agendar ' +
-      'y le guiaré en el proceso. Necesitará identificarse con su folio de participante ' +
-      'o, si es nuevo/a, registrarse primero.',
-  },
-  {
     keywords: ['cancelar', 'eliminar cita', 'quitar cita'],
     question: '¿Puedo cancelar mi cita?',
     answer:
@@ -74,12 +66,11 @@ const faqEntries: FAQEntry[] = [
       'Todo se realiza en una sola visita.',
   },
   {
-    keywords: ['folio', 'número', 'identificar', 'identificación'],
+    keywords: ['folio', 'identificar', 'identificación'],
     question: '¿Qué es mi folio de participante?',
     answer:
-      'Su folio es un identificador único que se le asigna al registrarse en el proyecto. ' +
-      'Tiene el formato COH-AA-NNNNN (por ejemplo, COH-25-00123). Lo necesitará para ' +
-      'agendar o cancelar citas y consultar su información.',
+      'Su folio es un numero de hasta 6 digitos que se le asigna al registrarse en el proyecto ' +
+      '(por ejemplo: 086002). Lo necesitara para agendar o cancelar citas y consultar su informacion.',
   },
   {
     keywords: ['contacto', 'teléfono', 'telefono', 'correo', 'email', 'comunicar'],
@@ -112,7 +103,7 @@ export function findFAQAnswer(message: string): string | null {
     }
   }
 
-  return bestScore >= 1 ? bestMatch!.answer : null;
+  return bestScore >= 2 ? bestMatch!.answer : null;
 }
 
 export function getAllFAQs(): { question: string; answer: string }[] {
