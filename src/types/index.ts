@@ -1,6 +1,7 @@
 export enum ConversationState {
   IDLE = 'IDLE',
   CHATTING = 'CHATTING',
+  HUMAN_TAKEOVER = 'HUMAN_TAKEOVER',
   SCHEDULE_IDENTIFY = 'SCHEDULE_IDENTIFY',
   SCHEDULE_COLLECT_DATA = 'SCHEDULE_COLLECT_DATA',
   SCHEDULE_PICK_DATE = 'SCHEDULE_PICK_DATE',
@@ -15,10 +16,21 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface StoredMessage {
+  id: string;
+  jid: string;
+  from: 'user' | 'bot' | 'human';
+  text: string;
+  timestamp: number;
+  senderName?: string;
+}
+
 export interface ConversationContext {
   state: ConversationState;
   lastActivity: number;
   history: ChatMessage[];
+  humanTakeoverAt?: number;
+  humanLastMessageAt?: number;
   participantUuid?: string;
   participantFolio?: string;
   participantName?: string;
@@ -27,6 +39,15 @@ export interface ConversationContext {
   pendingAppointment?: PendingAppointment;
   appointmentsToCancel?: AppointmentSummary[];
   selectedCancelIndex?: number;
+}
+
+export interface ChatSummary {
+  jid: string;
+  name: string;
+  lastMessage: string;
+  lastTimestamp: number;
+  unread: number;
+  state: ConversationState;
 }
 
 export interface NewParticipantData {

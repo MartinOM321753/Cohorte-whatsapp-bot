@@ -1,5 +1,6 @@
-import { ConversationState, ConversationContext, NewParticipantData } from '../types';
+import { ConversationState, ConversationContext, NewParticipantData, StoredMessage } from '../types';
 import { getConversation, setConversation, resetConversation } from '../services/conversation';
+import { pushMessage } from '../services/message-store';
 import * as api from '../services/api-client';
 import { findFAQAnswer } from '../knowledge/faq';
 import { chat } from '../services/ollama';
@@ -7,6 +8,9 @@ import { config } from '../config/env';
 import { getLogger } from '../services/logger';
 
 const log = getLogger('message-handler');
+
+const HUMAN_TAKEOVER_TIMEOUT_MS = parseInt(process.env.HUMAN_TAKEOVER_TIMEOUT_MINUTES || '30', 10) * 60 * 1000;
+const RESPONSE_DELAY_MS = parseInt(process.env.RESPONSE_DELAY_MS || '1500', 10);
 
 type Reply = (text: string) => Promise<void>;
 
@@ -47,6 +51,10 @@ function detectIntent(msg: string): Intent {
   return 'chat';
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function pushHistory(ctx: ConversationContext, role: 'user' | 'assistant', content: string) {
   ctx.history.push({ role, content });
   if (ctx.history.length > 20) ctx.history = ctx.history.slice(-20);
@@ -55,6 +63,8 @@ function pushHistory(ctx: ConversationContext, role: 'user' | 'assistant', conte
 async function sendReply(jid: string, ctx: ConversationContext, text: string, reply: Reply) {
   pushHistory(ctx, 'assistant', text);
   setConversation(jid, ctx);
+  const botMsg: StoredMessage = { id: `bot_${Date.now()}`, jid, from: 'bot', text, timestamp: Date.now() };
+  pushMessage(botMsg);
   await reply(text);
 }
 
@@ -63,13 +73,42 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
   if (!msg) return;
 
   const ctx = getConversation(jid);
+
+  // Store incoming message for admin panel
+  const stored: StoredMessage = { id: `usr_${Date.now()}`, jid, from: 'user', text: msg, timestamp: Date.now() };
+  pushMessage(stored);
+
+  // Check human takeover: if active and not expired, skip bot response
+  if (ctx.state === ConversationState.HUMAN_TAKEOVER) {
+    const elapsed = Date.now() - (ctx.humanLastMessageAt || 0);
+    if (elapsed < HUMAN_TAKEOVER_TIMEOUT_MS) {
+      pushHistory(ctx, 'user', msg);
+      setConversation(jid, ctx);
+      return; // Human is handling this chat
+    }
+    // Takeover expired — bot resumes
+    ctx.state = ConversationState.CHATTING;
+    ctx.humanTakeoverAt = undefined;
+    ctx.humanLastMessageAt = undefined;
+    setConversation(jid, ctx);
+    await delay(RESPONSE_DELAY_MS);
+    await sendReply(jid, ctx,
+      'Hola de nuevo, soy el asistente virtual de la Cohorte de Trabajadores de la Salud. ' +
+      '¿En qué puedo ayudarle?', reply);
+    return;
+  }
+
   pushHistory(ctx, 'user', msg);
 
   if (/^(salir|terminar|fin|adios|adiós|bye|chao)$/i.test(msg)) {
     resetConversation(jid);
-    await reply('¡Hasta luego! Si necesita algo más, no dude en escribirme. 👋');
+    await delay(RESPONSE_DELAY_MS);
+    await reply('¡Hasta luego! Si necesita algo más, no dude en escribirme.');
     return;
   }
+
+  // Natural response delay to avoid WhatsApp flagging
+  await delay(RESPONSE_DELAY_MS);
 
   switch (ctx.state) {
     case ConversationState.IDLE:

@@ -5,12 +5,17 @@ import makeWASocket, {
   WASocket,
   proto,
   Browsers,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import * as qrcode from 'qrcode-terminal';
 import { config } from '../config/env';
 import { handleMessage } from '../handlers/message-handler';
+import { bufferMessage } from './message-buffer';
+import { transcribeAudio } from './whisper';
+import { setContactName } from './message-store';
 import { getLogger } from './logger';
+import fs from 'fs';
 
 const log = getLogger('whatsapp');
 
@@ -38,6 +43,41 @@ export function getQR(): string | null {
   return qrCode;
 }
 
+export async function sendMessageAs(jid: string, text: string): Promise<void> {
+  if (!sock) throw new Error('WhatsApp not connected');
+  await sock.sendMessage(jid, { text });
+  messagesSent++;
+}
+
+export async function disconnectWhatsApp(): Promise<void> {
+  if (sock) {
+    await sock.logout().catch(() => {});
+    sock = null;
+    connected = false;
+    qrCode = null;
+    phoneNumber = undefined;
+    // Remove auth files so next connect generates a fresh QR
+    try {
+      const authDir = config.wa.authDir;
+      if (fs.existsSync(authDir)) {
+        const files = fs.readdirSync(authDir);
+        for (const f of files) fs.unlinkSync(`${authDir}/${f}`);
+      }
+    } catch (err) {
+      log.error({ err }, 'Error removing auth files');
+    }
+  }
+}
+
+export async function restartWhatsApp(): Promise<void> {
+  if (sock) {
+    try { sock.end(undefined); } catch {}
+    sock = null;
+    connected = false;
+  }
+  await startWhatsApp();
+}
+
 export async function startWhatsApp(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(config.wa.authDir);
 
@@ -51,7 +91,7 @@ export async function startWhatsApp(): Promise<void> {
     browser: Browsers.ubuntu('CohorteHWCS'),
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
-    getMessage: async (key) => {
+    getMessage: async (_key) => {
       return { conversation: '' } as proto.IMessage;
     },
     logger,
@@ -64,7 +104,7 @@ export async function startWhatsApp(): Promise<void> {
 
     if (qr) {
       qrCode = qr;
-      log.info('Nuevo código QR generado. Escanéelo con WhatsApp.');
+      log.info('Nuevo codigo QR generado. Escanee con WhatsApp.');
       qrcode.generate(qr, { small: true });
     }
 
@@ -80,13 +120,13 @@ export async function startWhatsApp(): Promise<void> {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-      log.warn({ statusCode, shouldReconnect }, 'Conexión a WhatsApp cerrada');
+      log.warn({ statusCode, shouldReconnect }, 'Conexion a WhatsApp cerrada');
 
       if (shouldReconnect) {
         log.info('Reconectando en 5 segundos...');
         setTimeout(() => startWhatsApp(), 5000);
       } else {
-        log.error('Sesión cerrada (loggedOut). Elimine la carpeta de auth y vuelva a escanear el QR.');
+        log.error('Sesion cerrada (loggedOut). Escanee un nuevo QR.');
       }
     }
   });
@@ -101,6 +141,32 @@ export async function startWhatsApp(): Promise<void> {
       const jid = msg.key.remoteJid;
       if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast')) continue;
 
+      // Extract contact name
+      const pushName = msg.pushName;
+      if (pushName) setContactName(jid, pushName);
+
+      // Handle audio messages
+      const audioMsg = msg.message.audioMessage;
+      if (audioMsg) {
+        messagesReceived++;
+        log.info({ from: jid }, 'Audio recibido, transcribiendo...');
+        try {
+          const buffer = await downloadMediaMessage(msg, 'buffer', {}) as Buffer;
+          const transcript = await transcribeAudio(buffer, audioMsg.mimetype || 'audio/ogg');
+          if (transcript) {
+            bufferMessage(jid, transcript, processBuffered);
+          } else {
+            const errorText = 'Disculpe, no pude procesar su mensaje de voz. ¿Podria escribirlo por favor?';
+            if (sock) await sock.sendMessage(jid, { text: errorText });
+            messagesSent++;
+          }
+        } catch (err) {
+          log.error({ err, jid }, 'Error processing audio');
+        }
+        continue;
+      }
+
+      // Handle text messages
       const text =
         msg.message.conversation ||
         msg.message.extendedTextMessage?.text ||
@@ -111,20 +177,25 @@ export async function startWhatsApp(): Promise<void> {
       messagesReceived++;
       log.info({ from: jid, text: text.substring(0, 80) }, 'Mensaje recibido');
 
-      try {
-        await handleMessage(jid, text, async (replyText: string) => {
-          if (!sock) return;
-          await sock.sendMessage(jid, { text: replyText });
-          messagesSent++;
-        });
-      } catch (err) {
-        log.error({ err, jid }, 'Error procesando mensaje');
-        try {
-          await sock?.sendMessage(jid, {
-            text: 'Disculpe, ocurrió un error. Escriba "menú" para reiniciar.',
-          });
-        } catch { /* ignore */ }
-      }
+      // Buffer the message instead of handling immediately
+      bufferMessage(jid, text, processBuffered);
     }
   });
+}
+
+async function processBuffered(jid: string, combinedText: string): Promise<void> {
+  try {
+    await handleMessage(jid, combinedText, async (replyText: string) => {
+      if (!sock) return;
+      await sock.sendMessage(jid, { text: replyText });
+      messagesSent++;
+    });
+  } catch (err) {
+    log.error({ err, jid }, 'Error procesando mensaje');
+    try {
+      await sock?.sendMessage(jid, {
+        text: 'Disculpe, ocurrio un error. Por favor intente de nuevo.',
+      });
+    } catch { /* ignore */ }
+  }
 }

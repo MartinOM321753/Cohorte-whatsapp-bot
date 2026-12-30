@@ -14,9 +14,18 @@ export const config = {
   wa: {
     authDir: process.env.WA_AUTH_DIR || './auth_store',
   },
+  whisper: {
+    url: process.env.WHISPER_URL || 'http://whisper:9000',
+    tempDir: process.env.WHISPER_TEMP_DIR || '/tmp/whisper-audio',
+  },
   bot: {
     conversationTimeoutMinutes: parseInt(process.env.CONVERSATION_TIMEOUT_MINUTES || '10', 10),
     timezone: process.env.TIMEZONE || 'America/Mexico_City',
     port: parseInt(process.env.BOT_PORT || '3100', 10),
+    conversationsDir: process.env.CONVERSATIONS_DIR || './conversations_store',
+    messagesDir: process.env.MESSAGES_STORE_DIR || './messages_store',
+    messageBufferMs: parseInt(process.env.MESSAGE_BUFFER_MS || '8000', 10),
+    responseDelayMs: parseInt(process.env.RESPONSE_DELAY_MS || '1500', 10),
+    humanTakeoverTimeoutMinutes: parseInt(process.env.HUMAN_TAKEOVER_TIMEOUT_MINUTES || '30', 10),
   },
 } as const;
