@@ -72,15 +72,31 @@ Si el usuario dice algo como "mi folio es 86" o "086002" o "es el 86002", la int
 Si dice "me equivoque, mi apellido es Garcia", la intencion es "correction" y extractedData: {"apellidoPaterno": "Garcia"}.
 Si dice "cancelar", "dejalo", "ya no", la intencion es "cancel_flow".`;
 
-let ollamaAvailable: boolean | null = null;
+let ollamaAvailableUntil = 0; // 0 = unknown, >0 = available until, -1 = check needed
+const COOLDOWN_MS = 30_000; // After an error, skip Ollama for 30s instead of forever
+
+function isOllamaAvailable(): boolean {
+  if (ollamaAvailableUntil === 0) return true; // unknown = try
+  if (ollamaAvailableUntil === -1) return false;
+  if (Date.now() > ollamaAvailableUntil) return true; // cooldown expired
+  return false;
+}
+
+function markOllamaDown(): void {
+  ollamaAvailableUntil = Date.now() + COOLDOWN_MS;
+}
+
+function markOllamaUp(): void {
+  ollamaAvailableUntil = 0;
+}
 
 export async function checkOllamaHealth(): Promise<boolean> {
   try {
     await axios.get(`${config.ollama.url}/api/tags`, { timeout: 5000 });
-    ollamaAvailable = true;
+    markOllamaUp();
     return true;
   } catch {
-    ollamaAvailable = false;
+    markOllamaDown();
     return false;
   }
 }
@@ -90,7 +106,7 @@ export async function classifyMessage(
   conversationState: string,
   history: ChatMessage[],
 ): Promise<ClassifyResult | null> {
-  if (ollamaAvailable === false) return null;
+  if (!isOllamaAvailable()) return null;
 
   const systemPrompt = CLASSIFY_PROMPT.replace('{STATE}', conversationState);
   const trimmed = history.slice(-6);
@@ -114,6 +130,7 @@ export async function classifyMessage(
       { timeout: 30_000 },
     );
 
+    markOllamaUp();
     const raw = res.data?.message?.content?.trim();
     if (!raw) return null;
 
@@ -126,6 +143,7 @@ export async function classifyMessage(
     };
   } catch (err) {
     log.warn({ err }, 'Error clasificando mensaje con Ollama');
+    markOllamaDown();
     return null;
   }
 }
@@ -134,7 +152,7 @@ export async function chat(
   userMessage: string,
   history: ChatMessage[],
 ): Promise<string | null> {
-  if (ollamaAvailable === false) return null;
+  if (!isOllamaAvailable()) return null;
 
   const trimmed = history.slice(-MAX_HISTORY);
 
@@ -156,10 +174,11 @@ export async function chat(
       { timeout: 60_000 },
     );
 
+    markOllamaUp();
     return res.data?.message?.content?.trim() || null;
   } catch (err) {
     log.warn({ err }, 'Ollama no disponible o error en la consulta');
-    ollamaAvailable = false;
+    markOllamaDown();
     return null;
   }
 }

@@ -11,7 +11,7 @@ import { Boom } from '@hapi/boom';
 import * as qrcode from 'qrcode-terminal';
 import { config } from '../config/env';
 import { handleMessage } from '../handlers/message-handler';
-import { bufferMessage } from './message-buffer';
+import { bufferMessage, holdForAudio, releaseAudio } from './message-buffer';
 import { transcribeAudio } from './whisper';
 import { setContactName } from './message-store';
 import { getLogger } from './logger';
@@ -150,19 +150,25 @@ export async function startWhatsApp(): Promise<void> {
       if (audioMsg) {
         messagesReceived++;
         log.info({ from: jid }, 'Audio recibido, transcribiendo...');
-        try {
-          const buffer = await downloadMediaMessage(msg, 'buffer', {}) as Buffer;
-          const transcript = await transcribeAudio(buffer, audioMsg.mimetype || 'audio/ogg');
-          if (transcript) {
-            bufferMessage(jid, transcript, processBuffered);
-          } else {
-            const errorText = 'Disculpe, no pude procesar su mensaje de voz. ¿Podria escribirlo por favor?';
-            if (sock) await sock.sendMessage(jid, { text: errorText });
-            messagesSent++;
+        // Hold the buffer open so text + audio get combined
+        holdForAudio(jid, processBuffered);
+        (async () => {
+          try {
+            const buffer = await downloadMediaMessage(msg, 'buffer', {}) as Buffer;
+            const transcript = await transcribeAudio(buffer, audioMsg.mimetype || 'audio/ogg');
+            if (transcript) {
+              releaseAudio(jid, transcript);
+            } else {
+              releaseAudio(jid, null);
+              const errorText = 'Disculpe, no pude procesar su mensaje de voz. ¿Podria escribirlo por favor?';
+              if (sock) await sock.sendMessage(jid, { text: errorText });
+              messagesSent++;
+            }
+          } catch (err) {
+            log.error({ err, jid }, 'Error processing audio');
+            releaseAudio(jid, null);
           }
-        } catch (err) {
-          log.error({ err, jid }, 'Error processing audio');
-        }
+        })();
         continue;
       }
 

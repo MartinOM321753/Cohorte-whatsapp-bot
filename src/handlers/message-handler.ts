@@ -158,6 +158,15 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
     return;
   }
 
+  // Natural response delay to avoid WhatsApp flagging
+  await delay(RESPONSE_DELAY_MS);
+
+  // Use Ollama to understand the message in context (non-blocking: falls back to regex if unavailable)
+  const classification = await classifyMessage(msg, ctx.state, ctx.history);
+  if (classification) {
+    log.info({ intent: classification.intent, confidence: classification.confidence, state: ctx.state }, 'AI classification');
+  }
+
   // Global escape: if user is stuck in a flow and says cancel/hello/etc, break out
   if (IN_FLOW_STATES.has(ctx.state)) {
     if (CANCEL_FLOW.test(msg)) {
@@ -168,7 +177,6 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
       ctx.appointmentsToCancel = undefined;
       ctx.selectedCancelIndex = undefined;
       setConversation(jid, ctx);
-      await delay(RESPONSE_DELAY_MS);
       await sendReply(jid, ctx, 'Entendido, he cancelado el proceso. ¿En que puedo ayudarle?', reply);
       return;
     }
@@ -180,7 +188,6 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
       ctx.appointmentsToCancel = undefined;
       ctx.selectedCancelIndex = undefined;
       setConversation(jid, ctx);
-      await delay(RESPONSE_DELAY_MS);
       await sendReply(jid, ctx, GREETING, reply);
       return;
     }
@@ -191,19 +198,9 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
       ctx.newParticipantData = undefined;
       ctx.collectField = undefined;
       setConversation(jid, ctx);
-      await delay(RESPONSE_DELAY_MS);
-      await handleChatting(jid, msg, ctx, reply);
+      await handleChatting(jid, msg, ctx, reply, classification);
       return;
     }
-  }
-
-  // Natural response delay to avoid WhatsApp flagging
-  await delay(RESPONSE_DELAY_MS);
-
-  // Use Ollama to understand the message in context (non-blocking: falls back to regex if unavailable)
-  const classification = await classifyMessage(msg, ctx.state, ctx.history);
-  if (classification) {
-    log.info({ intent: classification.intent, confidence: classification.confidence, state: ctx.state }, 'AI classification');
   }
 
   // AI-driven escape from stuck states
@@ -232,18 +229,18 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
       ctx.newParticipantData = undefined;
       ctx.collectField = undefined;
       setConversation(jid, ctx);
-      await handleChatting(jid, msg, ctx, reply);
+      await handleChatting(jid, msg, ctx, reply, classification);
       return;
     }
   }
 
   switch (ctx.state) {
     case ConversationState.IDLE:
-      await handleIdle(jid, msg, ctx, reply);
+      await handleIdle(jid, msg, ctx, reply, classification);
       return;
 
     case ConversationState.CHATTING:
-      await handleChatting(jid, msg, ctx, reply);
+      await handleChatting(jid, msg, ctx, reply, classification);
       return;
 
     case ConversationState.SCHEDULE_IDENTIFY:
@@ -276,13 +273,13 @@ export async function handleMessage(jid: string, text: string, reply: Reply): Pr
 
     default:
       ctx.state = ConversationState.CHATTING;
-      await handleChatting(jid, msg, ctx, reply);
+      await handleChatting(jid, msg, ctx, reply, classification);
   }
 }
 
 // ── First contact ──────────────────────────────────────────────────────
 
-async function handleIdle(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
+async function handleIdle(jid: string, msg: string, ctx: ConversationContext, reply: Reply, classification?: ClassifyResult | null) {
   ctx.state = ConversationState.CHATTING;
 
   const intent = detectIntent(msg);
@@ -326,16 +323,28 @@ async function handleIdle(jid: string, msg: string, ctx: ConversationContext, re
     return;
   }
 
-  // Direct question on first message
+  // Multi-line message that starts with a greeting (e.g. "Hola\nQuiero info")
+  // — greet, then answer the actual content
+  const lines = msg.split('\n').map(l => l.trim()).filter(Boolean);
+  if (lines.length > 1 && GREETING_RE.test(lines[0])) {
+    const substantive = lines.slice(1).join(' ');
+    await sendReply(jid, ctx, GREETING, reply);
+    if (substantive) await handleChat(jid, substantive, ctx, reply);
+    return;
+  }
+
+  // Direct question on first message — greet and answer in one go
   await sendReply(jid, ctx, GREETING, reply);
   await handleChat(jid, msg, ctx, reply);
 }
 
+
+
 // ── Conversational state ───────────────────────────────────────────────
 
-async function handleChatting(jid: string, msg: string, ctx: ConversationContext, reply: Reply) {
-  // Use AI classification if available, fall back to regex
-  const aiClassification = await classifyMessage(msg, ctx.state, ctx.history);
+async function handleChatting(jid: string, msg: string, ctx: ConversationContext, reply: Reply, existingClassification?: ClassifyResult | null) {
+  // Reuse classification from handleMessage if available, otherwise fall back to regex only
+  const aiClassification = existingClassification !== undefined ? existingClassification : null;
   const aiIntent = aiClassification?.intent;
   const regexIntent = detectIntent(msg);
 
@@ -418,8 +427,11 @@ async function handleChat(jid: string, msg: string, ctx: ConversationContext, re
 
   await sendReply(
     jid, ctx,
-    'Disculpe, en este momento no puedo procesar su mensaje. ' +
-    'Si lo desea, puedo registrar su solicitud para que un miembro del equipo le contacte.',
+    'Disculpe, no logre entender su consulta. Le puedo ayudar con:\n\n' +
+    '- Informacion sobre el proyecto y los estudios\n' +
+    '- Agendar o cancelar citas\n' +
+    '- Ponerle en contacto con el equipo\n\n' +
+    '¿En que puedo ayudarle?',
     reply,
   );
 }
