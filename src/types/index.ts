@@ -43,7 +43,10 @@ export interface ConversationContext {
 
 export interface ChatSummary {
   jid: string;
+  phone: string;
   name: string;
+  systemName?: string;
+  folio?: string;
   lastMessage: string;
   lastTimestamp: number;
   unread: number;

@@ -10,6 +10,8 @@ const MAX_MESSAGES_PER_CHAT = 200;
 
 const chats = new Map<string, StoredMessage[]>();
 const contactNames = new Map<string, string>();
+const systemNames = new Map<string, string>();
+const folios = new Map<string, string>();
 const unreadCounts = new Map<string, number>();
 
 const storeDir = process.env.MESSAGES_STORE_DIR || './messages_store';
@@ -63,7 +65,10 @@ export function getChatList(): ChatSummary[] {
     const ctx = getConversation(jid);
     summaries.push({
       jid,
+      phone: jidToPhone(jid),
       name: contactNames.get(jid) || jid.split('@')[0],
+      systemName: systemNames.get(jid),
+      folio: folios.get(jid),
       lastMessage: last.text.substring(0, 100),
       lastTimestamp: last.timestamp,
       unread: unreadCounts.get(jid) || 0,
@@ -81,6 +86,21 @@ export function markRead(jid: string): void {
 
 export function setContactName(jid: string, name: string): void {
   contactNames.set(jid, name);
+}
+
+export function setSystemIdentity(jid: string, name: string, folio: string): void {
+  systemNames.set(jid, name);
+  folios.set(jid, folio);
+}
+
+function jidToPhone(jid: string): string {
+  const raw = jid.split('@')[0].replace(/[^0-9]/g, '');
+  if (raw.length >= 10) {
+    const national = raw.length > 10 ? raw.slice(-10) : raw;
+    const country = raw.length > 10 ? raw.slice(0, raw.length - 10) : '';
+    return country ? `+${country} ${national}` : national;
+  }
+  return raw;
 }
 
 function saveToDisk(jid: string, messages: StoredMessage[]): void {

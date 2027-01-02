@@ -1,6 +1,6 @@
 import { ConversationState, ConversationContext, NewParticipantData, StoredMessage } from '../types';
 import { getConversation, setConversation, resetConversation } from '../services/conversation';
-import { pushMessage } from '../services/message-store';
+import { pushMessage, setSystemIdentity } from '../services/message-store';
 import * as api from '../services/api-client';
 import { findFAQAnswer } from '../knowledge/faq';
 import { chat, classifyMessage, ClassifyResult } from '../services/ollama';
@@ -487,6 +487,7 @@ async function handleScheduleIdentify(jid: string, msg: string, ctx: Conversatio
   ctx.participantUuid = participant.uuid;
   ctx.participantFolio = participant.folio;
   ctx.participantName = `${participant.persona.nombre} ${participant.persona.apellidoPaterno}`;
+  setSystemIdentity(jid, ctx.participantName, participant.folio);
   ctx.state = ConversationState.SCHEDULE_PICK_DATE;
   setConversation(jid, ctx);
 
@@ -757,6 +758,7 @@ async function handleCancelIdentify(jid: string, msg: string, ctx: ConversationC
   ctx.participantUuid = participant.uuid;
   ctx.participantFolio = participant.folio;
   ctx.participantName = `${participant.persona.nombre} ${participant.persona.apellidoPaterno}`;
+  setSystemIdentity(jid, ctx.participantName, participant.folio);
 
   const appointments = await api.getAppointmentsByParticipant(participant.uuid);
   const active = appointments.filter(a => a.estado === 'PROGRAMADA' || a.estado === 'CONFIRMADA');
