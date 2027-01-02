@@ -12,7 +12,13 @@ export const config = {
     model: process.env.OLLAMA_MODEL || 'gemma3:4b',
   },
   wa: {
+    provider: (process.env.WA_PROVIDER || 'baileys') as 'baileys' | 'meta_api',
     authDir: process.env.WA_AUTH_DIR || './auth_store',
+  },
+  meta: {
+    accessToken: process.env.META_WA_ACCESS_TOKEN || '',
+    phoneNumberId: process.env.META_WA_PHONE_NUMBER_ID || '',
+    verifyToken: process.env.META_WA_VERIFY_TOKEN || 'cohorte_hwcs_verify',
   },
   whisper: {
     url: process.env.WHISPER_URL || 'http://whisper:9000',

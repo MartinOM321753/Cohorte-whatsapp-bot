@@ -1,12 +1,19 @@
 import http from 'http';
-import { getStats, getQR, sendMessageAs, disconnectWhatsApp, restartWhatsApp } from './whatsapp';
 import { getActiveConversationCount, getConversation, setConversation } from './conversation';
 import { getMessages, getChatList, pushMessage, markRead } from './message-store';
 import { ConversationState, StoredMessage } from '../types';
+import { WhatsAppProvider } from './wa-provider';
+import { MetaApiProvider } from './wa-meta-api';
 import { getLogger } from './logger';
 import { config } from '../config/env';
 
 const log = getLogger('http');
+
+let waProvider: WhatsAppProvider | null = null;
+
+export function setWaProvider(provider: WhatsAppProvider): void {
+  waProvider = provider;
+}
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -50,22 +57,54 @@ export function startHttpServer(): void {
 }
 
 async function handleRoute(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+  if (!waProvider) {
+    return sendJson(res, 503, { error: 'Bot not initialized' });
+  }
+
+  // ── Meta API webhook ─────────────────────────────────────────────────
+  if (url.pathname === '/webhook' || url.pathname === '/api/bot/webhook') {
+    if (req.method === 'GET') {
+      const mode = url.searchParams.get('hub.mode') || '';
+      const token = url.searchParams.get('hub.verify_token') || '';
+      const challenge = url.searchParams.get('hub.challenge') || '';
+
+      if (waProvider instanceof MetaApiProvider) {
+        const result = waProvider.verifyWebhook(mode, token, challenge);
+        if (result !== null) {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end(result);
+          return;
+        }
+      }
+      return sendJson(res, 403, { error: 'Verification failed' });
+    }
+
+    if (req.method === 'POST') {
+      const body = JSON.parse(await readBody(req));
+      if (waProvider instanceof MetaApiProvider) {
+        waProvider.handleWebhook(body);
+      }
+      return sendJson(res, 200, { status: 'ok' });
+    }
+  }
+
+  // ── Standard routes ──────────────────────────────────────────────────
   if (url.pathname === '/health') {
-    const stats = getStats();
-    return sendJson(res, 200, { status: 'ok', waConnected: stats.waConnected });
+    const stats = waProvider.getStats();
+    return sendJson(res, 200, { status: 'ok', waConnected: stats.waConnected, provider: stats.provider });
   }
 
   if (url.pathname === '/api/bot/stats') {
-    const stats = getStats();
+    const stats = waProvider.getStats();
     stats.activeConversations = getActiveConversationCount();
     return sendJson(res, 200, stats);
   }
 
   if (url.pathname === '/api/bot/qr') {
-    const qr = getQR();
+    const qr = waProvider.getQR();
     if (qr) return sendJson(res, 200, { qr, connected: false });
-    const stats = getStats();
-    return sendJson(res, 200, { qr: null, connected: stats.waConnected, phone: stats.waPhoneNumber });
+    const stats = waProvider.getStats();
+    return sendJson(res, 200, { qr: null, connected: stats.waConnected, phone: stats.waPhoneNumber, provider: stats.provider });
   }
 
   if (url.pathname === '/api/bot/chats' && req.method === 'GET') {
@@ -82,7 +121,7 @@ async function handleRoute(req: http.IncomingMessage, res: http.ServerResponse, 
   if (url.pathname === '/api/bot/send' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req));
     if (!body.jid || !body.text) return sendJson(res, 400, { error: 'Missing jid or text' });
-    await sendMessageAs(body.jid, body.text);
+    await waProvider.sendMessage(body.jid, body.text);
     const msg: StoredMessage = { id: `human_${Date.now()}`, jid: body.jid, from: 'human', text: body.text, timestamp: Date.now(), senderName: 'Operador' };
     pushMessage(msg);
     const ctx = getConversation(body.jid);
@@ -105,12 +144,12 @@ async function handleRoute(req: http.IncomingMessage, res: http.ServerResponse, 
   }
 
   if (url.pathname === '/api/bot/wa-disconnect' && req.method === 'POST') {
-    await disconnectWhatsApp();
+    await waProvider.disconnect();
     return sendJson(res, 200, { ok: true });
   }
 
   if (url.pathname === '/api/bot/wa-reconnect' && req.method === 'POST') {
-    await restartWhatsApp();
+    await waProvider.restart();
     return sendJson(res, 200, { ok: true });
   }
 
